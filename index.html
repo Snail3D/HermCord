@@ -1737,6 +1737,34 @@ on($('sendBtn'), 'click', send);
 on($('textIn'), 'keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } });
 on($('textIn'), 'input', () => { const el = $('textIn'); el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 200) + 'px' });
 
+/* ── Attachments ── */
+function addAttachment(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    pendingFiles.push({ name: file.name, type: file.type.startsWith('image/') ? 'image' : 'document', dataUrl: reader.result });
+    renderAttachPreview();
+  };
+  reader.readAsDataURL(file);
+}
+
+function renderAttachPreview() {
+  $('attachPreview').innerHTML = pendingFiles.map((f, i) => {
+    if (f.type === 'image') {
+      return '<div class="attach-item"><img class="attach-thumb" src="' + f.dataUrl + '"><button class="attach-remove" onclick="removeAttachment(' + i + ')">&times;</button></div>';
+    }
+    return '<div class="attach-item" style="padding:8px;background:var(--bg-card);border-radius:var(--r-sm);font-size:12px">'
+      + esc(f.name) + '<button class="attach-remove" onclick="removeAttachment(' + i + ')">&times;</button></div>';
+  }).join('');
+}
+
+function removeAttachment(i) { pendingFiles.splice(i, 1); renderAttachPreview() }
+
+on($('btnAttach'), 'click', () => $('fileInput').click());
+on($('fileInput'), 'change', e => { for (const f of e.target.files) addAttachment(f); e.target.value = '' });
+on(document, 'dragover', e => { e.preventDefault(); $('dragOverlay').classList.add('active') });
+on(document, 'dragleave', e => { if (e.relatedTarget === null) $('dragOverlay').classList.remove('active') });
+on(document, 'drop', e => { e.preventDefault(); $('dragOverlay').classList.remove('active'); for (const f of e.dataTransfer.files) addAttachment(f) });
+
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').then(reg => {
     reg.addEventListener('updatefound', () => {
