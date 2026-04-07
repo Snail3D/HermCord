@@ -1299,6 +1299,107 @@ const $ = id => document.getElementById(id);
 const on = (el, event, handler, opts) => { if (!el) return; el.addEventListener(event, handler, opts); };
 function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 
+/* ── Config ── */
+function getK() { try { return JSON.parse(localStorage.getItem('hc-keys') || '{}') } catch { return {} } }
+function setK(k) {
+  try { localStorage.setItem('hc-keys', JSON.stringify(k)); return true }
+  catch (e) { console.warn('Config save failed:', e?.message || e); return false }
+}
+function getServers() { try { return JSON.parse(localStorage.getItem('hc-servers') || '[]') } catch { return [] } }
+function setServers(s) { localStorage.setItem('hc-servers', JSON.stringify(s)) }
+
+/* ── IndexedDB ── */
+const HermDB = {
+  _db: null,
+  open() {
+    if (this._db) return Promise.resolve(this._db);
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('hermcord', 1);
+      req.onupgradeneeded = e => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains('channels')) {
+          const cs = db.createObjectStore('channels', { keyPath: 'id' });
+          cs.createIndex('serverId', 'serverId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('messages')) {
+          const ms = db.createObjectStore('messages', { keyPath: 'id' });
+          ms.createIndex('channelId', 'channelId', { unique: false });
+          ms.createIndex('threadId', 'threadId', { unique: false });
+          ms.createIndex('time', 'time', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('threads')) {
+          const ts = db.createObjectStore('threads', { keyPath: 'id' });
+          ts.createIndex('channelId', 'channelId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('sessions')) {
+          db.createObjectStore('sessions', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('queue')) {
+          db.createObjectStore('queue', { keyPath: 'id', autoIncrement: true });
+        }
+      };
+      req.onsuccess = e => { this._db = e.target.result; resolve(this._db) };
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async put(store, record) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      tx.objectStore(store).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+  async get(store, id) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const req = db.transaction(store).objectStore(store).get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async getAll(store, indexName, key) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store);
+      const src = indexName ? tx.objectStore(store).index(indexName) : tx.objectStore(store);
+      const req = key ? src.getAll(key) : src.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async delete(store, id) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      tx.objectStore(store).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+};
+
+/* ── Default State ── */
+const DEFAULT_CHANNELS = [
+  { id: 'hermes', serverId: 'local', name: 'hermes', description: 'Main agent channel — messages auto-thread' },
+  { id: 'sessions', serverId: 'local', name: 'sessions', description: 'Active Claude Code sessions' },
+  { id: 'tasks', serverId: 'local', name: 'tasks', description: 'Task queue and status' },
+  { id: 'memory', serverId: 'local', name: 'memory', description: 'Hermes memory and personality' },
+  { id: 'models', serverId: 'local', name: 'models', description: 'Model switching and provider status' },
+];
+
+async function initDefaultState() {
+  const servers = getServers();
+  if (servers.length === 0) {
+    setServers([{ id: 'local', name: 'Hermes Local', icon: 'H', color: 'var(--teal)' }]);
+  }
+  for (const ch of DEFAULT_CHANNELS) {
+    const existing = await HermDB.get('channels', ch.id);
+    if (!existing) await HermDB.put('channels', { ...ch, unread: 0, createdAt: Date.now() });
+  }
+}
+
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').then(reg => {
     reg.addEventListener('updatefound', () => {
@@ -1314,7 +1415,10 @@ if ('serviceWorker' in navigator) {
   setInterval(() => navigator.serviceWorker.getRegistration().then(r => r?.update()), 3600000);
 }
 
-console.log('HermCord shell loaded');
+(async () => {
+  await initDefaultState();
+  console.log('HermCord initialized');
+})();
 </script>
 </body>
 </html>
