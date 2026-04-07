@@ -1400,6 +1400,147 @@ async function initDefaultState() {
   }
 }
 
+/* ── App State ── */
+let activeServerId = 'local';
+let activeChannelId = 'hermes';
+let activeThreadId = null;
+
+/* ── Channel Rendering ── */
+async function renderChannels() {
+  const channels = await HermDB.getAll('channels', 'serverId', activeServerId);
+  const threads = await HermDB.getAll('threads');
+  let html = '';
+  for (const ch of channels) {
+    html += '<div class="channel' + (ch.id === activeChannelId && !activeThreadId ? ' active' : '') + '" data-channel="' + ch.id + '">'
+      + '<span class="hash">#</span> ' + esc(ch.name)
+      + (ch.unread > 0 ? '<span class="unread">' + ch.unread + '</span>' : '')
+      + '</div>';
+    const chThreads = threads.filter(t => t.channelId === ch.id && !t.archived).slice(-5);
+    if (chThreads.length > 0) {
+      html += '<div class="thread-list">';
+      for (const t of chThreads) {
+        html += '<div class="thread-item' + (t.id === activeThreadId ? ' active' : '') + '" data-thread="' + t.id + '" data-channel="' + ch.id + '">'
+          + '<span class="thread-icon">&#x2514;</span> ' + esc(t.title)
+          + '</div>';
+      }
+      html += '</div>';
+    }
+  }
+  $('channelList').innerHTML = html;
+}
+
+async function switchChannel(channelId) {
+  activeChannelId = channelId;
+  activeThreadId = null;
+  const ch = await HermDB.get('channels', channelId);
+  if (ch) {
+    $('chatTitle').textContent = ch.name;
+    $('chatDesc').textContent = ch.description || '';
+    $('textIn').placeholder = 'Message #' + ch.name + '  —  /help /models /spawn';
+    if (ch.unread > 0) { ch.unread = 0; await HermDB.put('channels', ch) }
+  }
+  await renderChannels();
+  await renderMessages();
+}
+
+async function openThread(channelId, threadId) {
+  activeChannelId = channelId;
+  activeThreadId = threadId;
+  const thread = await HermDB.get('threads', threadId);
+  $('chatTitle').textContent = thread?.title || 'Thread';
+  $('chatDesc').textContent = 'Thread in #' + channelId;
+  $('textIn').placeholder = 'Reply in thread';
+  await renderChannels();
+  await renderMessages();
+}
+
+function switchServer(serverId) {
+  activeServerId = serverId;
+  document.querySelectorAll('.server-icon').forEach(el => {
+    el.classList.toggle('active', el.dataset.server === serverId);
+  });
+  const servers = getServers();
+  const server = servers.find(s => s.id === serverId);
+  if (server) $('serverHeader').innerHTML = '<span>&#x26A1;</span> ' + esc(server.name);
+  activeChannelId = null;
+  renderChannels().then(() => {
+    const first = $('channelList')?.querySelector('.channel');
+    if (first) switchChannel(first.dataset.channel);
+  });
+}
+
+on($('serverRail'), 'click', e => {
+  const icon = e.target.closest('.server-icon');
+  if (icon && icon.dataset.server) switchServer(icon.dataset.server);
+});
+
+on($('channelList'), 'click', e => {
+  const thread = e.target.closest('.thread-item');
+  if (thread) { openThread(thread.dataset.channel, thread.dataset.thread); return }
+  const ch = e.target.closest('.channel');
+  if (ch) switchChannel(ch.dataset.channel);
+});
+
+/* ── Message Rendering ── */
+async function renderMessages() {
+  const container = $('messages');
+  if (!activeChannelId) { container.innerHTML = ''; return }
+  const messages = await HermDB.getAll('messages', 'channelId', activeChannelId);
+  const filtered = activeThreadId
+    ? messages.filter(m => m.threadId === activeThreadId)
+    : messages.filter(m => !m.threadId);
+  if (filtered.length === 0) {
+    const name = activeThreadId ? 'this thread' : '#' + esc(activeChannelId);
+    container.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;color:var(--text-3)">'
+      + '<div style="font-size:32px;margin-bottom:8px">#</div>'
+      + '<div style="font-size:15px;font-weight:600">Welcome to ' + name + '</div>'
+      + '<div style="font-size:13px;margin-top:4px">This is the start of the conversation.</div>'
+      + '</div>';
+    return;
+  }
+  const sorted = filtered.sort((a, b) => a.time - b.time);
+  const parts = await Promise.all(sorted.map(m => renderMessage(m)));
+  container.innerHTML = parts.join('');
+  container.scrollTop = container.scrollHeight;
+}
+
+async function renderMessage(m) {
+  const avatarClass = m.role === 'user' ? 'user' : m.role === 'system' ? 'system' : 'hermes';
+  const authorClass = m.role === 'user' ? 'user-color' : m.role === 'hermes' ? 'hermes' : '';
+  const authorName = m.role === 'user' ? (m.author || 'Eric') : m.role === 'system' ? 'System' : 'Hermes';
+  const avatarLetter = m.role === 'user' ? 'E' : m.role === 'system' ? '\u2699' : 'H';
+  const badge = m.role === 'hermes' ? '<span class="msg-badge agent">AGENT</span>' : '';
+  const modelTag = m.model ? '<span class="model-tag">' + esc(m.model) + '</span>' : '';
+  const timeStr = m.time ? new Date(m.time).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+  const imageHtml = m.image ? '<img src="' + esc(m.image) + '" style="max-width:400px;max-height:300px;border-radius:var(--r-md);margin-bottom:8px;display:block">' : '';
+  const content = m.raw ? m.text : esc(m.text);
+
+  let threadHtml = '';
+  if (!m.threadId) {
+    const threads = await HermDB.getAll('threads', 'channelId', m.channelId);
+    const thread = threads.find(t => t.parentMsgId === m.id);
+    if (thread) {
+      const threadMsgs = (await HermDB.getAll('messages', 'threadId', thread.id)).length;
+      threadHtml = '<div class="thread-spawn" onclick="openThread(\'' + m.channelId + '\',\'' + thread.id + '\')">'
+        + '\uD83E\uDDF5 <span class="count">' + threadMsgs + ' messages</span> \u2014 ' + esc(thread.title)
+        + '</div>';
+    }
+  }
+
+  return '<div class="message" data-msg-id="' + m.id + '">'
+    + '<div class="msg-avatar ' + avatarClass + '">' + avatarLetter + '</div>'
+    + '<div class="msg-body">'
+    + '<div class="msg-header">'
+    + '<span class="msg-author ' + authorClass + '">' + esc(authorName) + '</span> '
+    + badge + ' ' + modelTag + ' '
+    + '<span class="msg-time">' + timeStr + '</span>'
+    + '</div>'
+    + imageHtml
+    + '<div class="msg-text">' + content + '</div>'
+    + threadHtml
+    + '</div></div>';
+}
+
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').then(reg => {
     reg.addEventListener('updatefound', () => {
@@ -1417,7 +1558,8 @@ if ('serviceWorker' in navigator) {
 
 (async () => {
   await initDefaultState();
-  console.log('HermCord initialized');
+  await renderChannels();
+  await switchChannel('hermes');
 })();
 </script>
 </body>
