@@ -1681,6 +1681,19 @@ async function send() {
   if (!text && !firstImage) return;
 
   _sending = true;
+
+  // Check for slash command
+  if (text.startsWith('/')) {
+    const cmd = parseCommand(text);
+    if (cmd) {
+      $('textIn').value = '';
+      $('textIn').style.height = 'auto';
+      await cmd.handler(cmd.args);
+      _sending = false;
+      return;
+    }
+  }
+
   $('textIn').value = '';
   $('textIn').style.height = 'auto';
   pendingFiles = [];
@@ -1764,6 +1777,120 @@ on($('fileInput'), 'change', e => { for (const f of e.target.files) addAttachmen
 on(document, 'dragover', e => { e.preventDefault(); $('dragOverlay').classList.add('active') });
 on(document, 'dragleave', e => { if (e.relatedTarget === null) $('dragOverlay').classList.remove('active') });
 on(document, 'drop', e => { e.preventDefault(); $('dragOverlay').classList.remove('active'); for (const f of e.dataTransfer.files) addAttachment(f) });
+
+/* ── Commands ── */
+const COMMANDS = {
+  help: { desc: 'Show available commands', handler: cmdHelp },
+  clear: { desc: 'Clear current channel messages', handler: cmdClear },
+  models: { desc: 'List and switch AI models', handler: cmdModels },
+  spawn: { desc: 'Spawn a Claude Code session', handler: cmdSpawn },
+  memory: { desc: 'View Hermes memory', handler: cmdMemory },
+  channel: { desc: 'Create a new channel', handler: cmdChannel },
+};
+
+function parseCommand(text) {
+  if (!text.startsWith('/')) return null;
+  const parts = text.slice(1).split(/\s+/);
+  const name = parts[0].toLowerCase();
+  const args = parts.slice(1).join(' ');
+  if (COMMANDS[name]) return { name, args, handler: COMMANDS[name].handler };
+  return null;
+}
+
+async function cmdHelp() {
+  const lines = Object.entries(COMMANDS).map(([n, c]) => '**/' + n + '** \u2014 ' + c.desc).join('\n');
+  await addMessage(activeChannelId, { role: 'system', text: lines, threadId: activeThreadId });
+  await renderMessages();
+}
+
+async function cmdClear() {
+  const msgs = await HermDB.getAll('messages', 'channelId', activeChannelId);
+  for (const m of msgs) await HermDB.delete('messages', m.id);
+  await renderMessages();
+}
+
+async function cmdModels(args) {
+  if (args && args.startsWith('switch ')) {
+    const target = args.slice(7).trim();
+    const k = getK();
+    if (PROVIDERS[target]) {
+      k.aiProvider = target; k.aiModel = PROVIDERS[target].chatModel; setK(k);
+      $('connModel').textContent = PROVIDERS[target].chatModel || PROVIDERS[target].label;
+      await addMessage(activeChannelId, { role: 'system', text: 'Switched to **' + PROVIDERS[target].label + '** (`' + PROVIDERS[target].chatModel + '`)', threadId: activeThreadId });
+    } else {
+      k.aiProvider = 'local'; k.aiModel = target; setK(k);
+      $('connModel').textContent = target;
+      await addMessage(activeChannelId, { role: 'system', text: 'Switched to local model: `' + target + '`', threadId: activeThreadId });
+    }
+    await renderMessages(); return;
+  }
+  const k = getK(); const current = getProvider(k);
+  let text = '**Active:** `' + (current.chatModel || current.label) + '` via ' + current.label + '\n\n**Providers:**\n';
+  text += Object.entries(PROVIDERS).map(([id, p]) => '- `' + id + '` \u2014 ' + p.label + (id === current.id ? ' \u2705' : '')).join('\n');
+  text += '\n\nSwitch: `/models switch <name>`';
+  try {
+    const res = await fetch('http://localhost:11434/api/tags');
+    const data = await res.json();
+    if (data.models?.length) {
+      text += '\n\n**Local Ollama:**\n' + data.models.map(m => '- `' + m.name + '` (' + (m.size / 1e9).toFixed(1) + 'GB)').join('\n');
+    }
+  } catch {}
+  await addMessage(activeChannelId, { role: 'system', text, threadId: activeThreadId });
+  await renderMessages();
+}
+
+async function cmdSpawn(args) {
+  await addMessage(activeChannelId, { role: 'system', text: '\uD83D\uDEA7 Session spawning via Clawhip coming soon.\nTask: ' + (args || '(none)'), threadId: activeThreadId });
+  await renderMessages();
+}
+
+async function cmdMemory() {
+  await addMessage(activeChannelId, { role: 'system', text: '\uD83D\uDEA7 Memory viewer coming soon. Files at `/Users/snailmac/hermes/`.', threadId: activeThreadId });
+  await renderMessages();
+}
+
+async function cmdChannel(args) {
+  if (!args) { await addMessage(activeChannelId, { role: 'system', text: 'Usage: `/channel <name>`', threadId: activeThreadId }); await renderMessages(); return }
+  const name = args.trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  if (await HermDB.get('channels', name)) { await addMessage(activeChannelId, { role: 'system', text: '#' + name + ' already exists.', threadId: activeThreadId }); await renderMessages(); return }
+  await HermDB.put('channels', { id: name, serverId: activeServerId, name, description: '', unread: 0, createdAt: Date.now() });
+  await renderChannels();
+  await addMessage(activeChannelId, { role: 'system', text: 'Created **#' + name + '**', threadId: activeThreadId });
+  await renderMessages();
+}
+
+/* ── Settings ── */
+function renderSettings() {
+  const k = getK();
+  const settingsHtml = '<div class="gm-field"><label>AI Provider</label>'
+    + '<select onchange="updateSetting(\'aiProvider\', this.value)">'
+    + Object.entries(PROVIDERS).map(([id, p]) => '<option value="' + id + '"' + (k.aiProvider === id ? ' selected' : '') + '>' + p.label + '</option>').join('')
+    + '</select></div>'
+    + '<div class="gm-field"><label>API Key</label><input type="password" value="' + (k.aiKey || '') + '" placeholder="sk-... or gsk_..." onchange="updateSetting(\'aiKey\', this.value)"></div>'
+    + '<div class="gm-field"><label>Model</label><input type="text" value="' + (k.aiModel || '') + '" placeholder="Auto-detect from provider" onchange="updateSetting(\'aiModel\', this.value)"></div>'
+    + '<div class="gm-field"><label>Custom Base URL</label><input type="text" value="' + (k.aiBaseUrl || '') + '" placeholder="Leave blank for default" onchange="updateSetting(\'aiBaseUrl\', this.value)"></div>'
+    + '<div class="gm-field"><label>System Prompt</label><textarea rows="4" placeholder="You are Hermes..." onchange="updateSetting(\'sysPrompt\', this.value)">' + esc(k.sysPrompt || '') + '</textarea></div>'
+    + '<div class="gm-field"><label>Your Name</label><input type="text" value="' + esc(k.userName || 'Eric') + '" onchange="updateSetting(\'userName\', this.value)"></div>'
+    + '<div class="gm-toggle" onclick="toggleTheme()"><span>Light Mode</span>'
+    + '<div class="gm-toggle-track' + (document.documentElement.dataset.theme === 'light' ? ' on' : '') + '"><div class="gm-toggle-thumb"></div></div></div>';
+  $('settingsBody').innerHTML = settingsHtml;
+}
+
+function updateSetting(key, value) {
+  const k = getK(); k[key] = value; setK(k);
+  const provider = getProvider(k);
+  $('connModel').textContent = k.aiModel || provider.chatModel || provider.label;
+}
+
+function toggleTheme() {
+  const html = document.documentElement;
+  html.dataset.theme = html.dataset.theme === 'dark' ? 'light' : 'dark';
+  renderSettings();
+}
+
+on($('btnSettings'), 'click', () => { renderSettings(); $('settingsOverlay').classList.add('open') });
+on($('settingsClose'), 'click', () => $('settingsOverlay').classList.remove('open'));
+on($('settingsOverlay'), 'click', e => { if (e.target === $('settingsOverlay')) $('settingsOverlay').classList.remove('open') });
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').then(reg => {
