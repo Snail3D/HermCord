@@ -1513,7 +1513,7 @@ async function renderMessage(m) {
   const modelTag = m.model ? '<span class="model-tag">' + esc(m.model) + '</span>' : '';
   const timeStr = m.time ? new Date(m.time).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
   const imageHtml = m.image ? '<img src="' + esc(m.image) + '" style="max-width:400px;max-height:300px;border-radius:var(--r-md);margin-bottom:8px;display:block">' : '';
-  const content = m.raw ? m.text : esc(m.text);
+  const content = m.raw ? m.text : renderMd(m.text);
 
   let threadHtml = '';
   if (!m.threadId) {
@@ -1536,10 +1536,206 @@ async function renderMessage(m) {
     + '<span class="msg-time">' + timeStr + '</span>'
     + '</div>'
     + imageHtml
-    + '<div class="msg-text">' + content + '</div>'
+    + '<div class="msg-text md-content">' + content + '</div>'
     + threadHtml
     + '</div></div>';
 }
+
+/* ── Message Helpers ── */
+function createId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8) }
+
+async function addMessage(channelId, msg) {
+  const record = {
+    id: createId(),
+    channelId,
+    threadId: msg.threadId || null,
+    role: msg.role || 'user',
+    author: msg.author || null,
+    text: msg.text,
+    raw: msg.raw || false,
+    model: msg.model || null,
+    image: msg.image || null,
+    time: Date.now(),
+    sourceId: msg.sourceId || null,
+    processedBy: msg.processedBy || 'local',
+  };
+  await HermDB.put('messages', record);
+  return record;
+}
+
+/* ── Markdown ── */
+function renderMd(text) {
+  if (!text) return '';
+  let html = esc(text);
+  html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const label = lang ? '<div style="font-size:11px;color:var(--text-3);padding:4px 12px;border-bottom:1px solid var(--border)">' + lang + '</div>' : '';
+    return '<pre>' + label + '<code>' + code + '</code></pre>';
+  });
+  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
+  html = html.replace(/~~(.+?)~~/g, '<del>$1</del>');
+  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  html = html.replace(/^### (.+)$/gm, '<h4>$1</h4>');
+  html = html.replace(/^## (.+)$/gm, '<h3>$1</h3>');
+  html = html.replace(/^# (.+)$/gm, '<h2>$1</h2>');
+  html = html.replace(/^&gt; (.+)$/gm, '<blockquote>$1</blockquote>');
+  html = html.replace(/^[*-] (.+)$/gm, '<li>$1</li>');
+  html = html.replace(/((?:<li>.*<\/li>\n?)+)/g, '<ul>$1</ul>');
+  html = html.replace(/\n/g, '<br>');
+  html = html.replace(/<\/(pre|blockquote|ul|table|h[2-4])><br>/g, '</$1>');
+  html = html.replace(/<br><(pre|blockquote|ul|table|h[2-4])/g, '<$1');
+  return html;
+}
+
+/* ── Provider Routing ── */
+const PROVIDERS = {
+  local: { label: 'Local (Ollama)', apiType: 'openai', baseUrl: 'http://localhost:11434/v1', chatModel: '', maxTokens: 8192 },
+  groq: { label: 'Groq', apiType: 'openai', baseUrl: 'https://api.groq.com/openai/v1', chatModel: 'llama-3.3-70b-versatile', maxTokens: 4096 },
+  openrouter: { label: 'OpenRouter', apiType: 'openai', baseUrl: 'https://openrouter.ai/api/v1', chatModel: 'minimax/minimax-m2.7', maxTokens: 8192 },
+  fireworks: { label: 'Fireworks', apiType: 'openai', baseUrl: 'https://api.fireworks.ai/inference/v1', chatModel: 'accounts/fireworks/models/kimi-k2p5', maxTokens: 16384 },
+  anthropic: { label: 'Anthropic', apiType: 'anthropic', baseUrl: 'https://api.anthropic.com', chatModel: 'claude-sonnet-4-20250514', maxTokens: 8192 },
+};
+
+function getProvider(k) {
+  const id = k?.aiProvider || 'local';
+  const preset = PROVIDERS[id] || PROVIDERS.local;
+  return { ...preset, id, baseUrl: k?.aiBaseUrl || preset.baseUrl, chatModel: k?.aiModel || preset.chatModel, apiKey: k?.aiKey || '' };
+}
+
+async function streamChat(messages, onChunk, onDone) {
+  const k = getK();
+  const provider = getProvider(k);
+  const headers = { 'Content-Type': 'application/json' };
+  let url, body;
+
+  if (provider.apiType === 'anthropic') {
+    headers['x-api-key'] = provider.apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+    headers['anthropic-dangerous-direct-browser-access'] = 'true';
+    url = provider.baseUrl + '/v1/messages';
+    body = JSON.stringify({
+      model: provider.chatModel, max_tokens: provider.maxTokens,
+      messages: messages.map(m => ({ role: m.role === 'hermes' ? 'assistant' : m.role === 'system' ? 'user' : 'user', content: m.text })),
+      stream: true,
+    });
+  } else {
+    if (provider.apiKey) headers['Authorization'] = 'Bearer ' + provider.apiKey;
+    url = provider.baseUrl + '/chat/completions';
+    body = JSON.stringify({
+      model: provider.chatModel, max_tokens: provider.maxTokens,
+      messages: messages.map(m => ({ role: m.role === 'hermes' ? 'assistant' : m.role === 'system' ? 'system' : 'user', content: m.text })),
+      stream: true,
+    });
+  }
+
+  const res = await fetch(url, { method: 'POST', headers, body });
+  if (!res.ok) { const err = await res.text(); throw new Error('Provider error (' + res.status + '): ' + err.slice(0, 200)) }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '', full = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue;
+      const data = line.slice(6).trim();
+      if (data === '[DONE]') continue;
+      try {
+        const json = JSON.parse(data);
+        let chunk = '';
+        if (provider.apiType === 'anthropic') {
+          if (json.type === 'content_block_delta') chunk = json.delta?.text || '';
+        } else {
+          chunk = json.choices?.[0]?.delta?.content || '';
+        }
+        if (chunk) { full += chunk; onChunk(full, chunk) }
+      } catch {}
+    }
+  }
+  onDone(full);
+  return full;
+}
+
+/* ── Threads ── */
+async function createThread(channelId, parentMsgId, title) {
+  const thread = { id: createId(), channelId, parentMsgId, title: title || 'New thread', createdAt: Date.now(), archived: false };
+  await HermDB.put('threads', thread);
+  return thread;
+}
+
+/* ── Send ── */
+let _sending = false;
+let pendingFiles = [];
+
+async function send() {
+  if (_sending) return;
+  const text = $('textIn').value.trim();
+  const images = pendingFiles.filter(f => f.type === 'image').map(f => f.dataUrl);
+  const firstImage = images[0] || null;
+  if (!text && !firstImage) return;
+
+  _sending = true;
+  $('textIn').value = '';
+  $('textIn').style.height = 'auto';
+  pendingFiles = [];
+  if ($('attachPreview')) $('attachPreview').innerHTML = '';
+
+  // Save user message
+  const userMsg = await addMessage(activeChannelId, { role: 'user', text, author: getK().userName || 'Eric', image: firstImage, threadId: activeThreadId });
+
+  // Auto-thread in #hermes
+  if (activeChannelId === 'hermes' && !activeThreadId) {
+    const thread = await createThread('hermes', userMsg.id, text.slice(0, 60));
+    activeThreadId = thread.id;
+    userMsg.threadId = thread.id;
+    await HermDB.put('messages', userMsg);
+    await renderChannels();
+  }
+
+  await renderMessages();
+  $('typingIndicator').classList.add('active');
+
+  // Build context
+  const allMsgs = await HermDB.getAll('messages', 'channelId', activeChannelId);
+  const recent = allMsgs
+    .filter(m => activeThreadId ? m.threadId === activeThreadId : !m.threadId)
+    .sort((a, b) => a.time - b.time)
+    .slice(-20);
+  const k = getK();
+  const contextMsgs = [];
+  if (k.sysPrompt) contextMsgs.push({ role: 'system', text: k.sysPrompt });
+  contextMsgs.push(...recent);
+
+  try {
+    const provider = getProvider(k);
+    const aiMsg = await addMessage(activeChannelId, { role: 'hermes', text: '...', model: provider.chatModel, threadId: activeThreadId });
+
+    await streamChat(contextMsgs, (full) => {
+      const el = document.querySelector('[data-msg-id="' + aiMsg.id + '"] .msg-text');
+      if (el) el.innerHTML = renderMd(full);
+      $('messages').scrollTop = $('messages').scrollHeight;
+    }, async (full) => {
+      aiMsg.text = full;
+      await HermDB.put('messages', aiMsg);
+    });
+  } catch (err) {
+    await addMessage(activeChannelId, { role: 'system', text: 'Error: ' + err.message, threadId: activeThreadId });
+  } finally {
+    _sending = false;
+    $('typingIndicator').classList.remove('active');
+    await renderMessages();
+  }
+}
+
+on($('sendBtn'), 'click', send);
+on($('textIn'), 'keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } });
+on($('textIn'), 'input', () => { const el = $('textIn'); el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 200) + 'px' });
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').then(reg => {
@@ -1560,6 +1756,9 @@ if ('serviceWorker' in navigator) {
   await initDefaultState();
   await renderChannels();
   await switchChannel('hermes');
+  const k = getK();
+  const provider = getProvider(k);
+  $('connModel').textContent = k.aiModel || provider.chatModel || provider.label;
 })();
 </script>
 </body>
